@@ -1,0 +1,284 @@
+import json
+import os
+import queue
+import sqlite3
+import threading
+import tkinter as tk
+from contextlib import closing
+from pathlib import Path
+from tkinter import messagebox, ttk
+from uuid import uuid4
+
+import psycopg
+from dotenv import load_dotenv
+from psycopg.rows import dict_row
+
+from app import ask_ollama, read_schema
+
+
+DATABASES = {
+    "shop": (
+        "Boutique : clients, commandes et montants en euros. "
+        "Pour calculer les dépenses d'un client, relie orders.customer_id "
+        "à customers.id, filtre sur customers.name et additionne orders.amount_eur."
+    ),
+    "reservations": (
+        "Hôtel : voyageurs, chambres et réservations. "
+        "Relie bookings.room_id à rooms.id pour compter les réservations par chambre."
+    ),
+}
+
+FEEDBACK_PATH = Path(__file__).with_name("feedback.sqlite3")
+BACKGROUND = "#f3f5fa"
+INK = "#152238"
+ACCENT = "#254fc2"
+
+
+def answer_question(question, history):
+    database_url = os.environ["DATABASE_URL"]
+    model = os.environ["OLLAMA_MODEL"]
+
+    schemas = {}
+    for database, description in DATABASES.items():
+        with psycopg.connect(
+            database_url,
+            dbname=database,
+            autocommit=True,
+            connect_timeout=5,
+            row_factory=dict_row,
+        ) as connection:
+            schemas[database] = {
+                "description": description,
+                **read_schema(connection),
+            }
+
+    clarification, queries = ask_ollama(question, schemas, history, model)
+    if clarification:
+        return clarification, queries, clarification
+
+    results = []
+    for database, query in queries.items():
+        try:
+            with psycopg.connect(
+                database_url,
+                dbname=database,
+                connect_timeout=5,
+                row_factory=dict_row,
+            ) as connection:
+                connection.execute("SET TRANSACTION READ ONLY")
+                connection.execute("SET LOCAL statement_timeout = '3s'")
+
+                with connection.cursor(name="schema_pilot_gui_results") as cursor:
+                    cursor.execute(query)
+                    rows = cursor.fetchmany(20)
+        except psycopg.Error as error:
+            results.append(f"{database}\nErreur PostgreSQL : {error}")
+            continue
+
+        lines = [
+            "  ·  ".join(f"{key} : {value}" for key, value in row.items())
+            for row in rows
+        ]
+        results.append(f"{database}\n" + "\n".join(lines or ["Aucun résultat."]))
+
+    return "\n\n".join(results), queries, None
+
+
+def save_feedback(response_id, question, answer, queries, rating):
+    with closing(sqlite3.connect(FEEDBACK_PATH)) as connection, connection:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS feedback (
+                response_id TEXT PRIMARY KEY,
+                question TEXT NOT NULL,
+                answer TEXT NOT NULL,
+                queries_json TEXT NOT NULL,
+                rating TEXT NOT NULL CHECK (rating IN ('like', 'dislike')),
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        connection.execute("""
+            INSERT INTO feedback (response_id, question, answer, queries_json, rating)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(response_id) DO UPDATE SET
+                rating = excluded.rating,
+                updated_at = CURRENT_TIMESTAMP
+        """, (response_id, question, answer, json.dumps(queries, ensure_ascii=False), rating))
+
+
+class SchemaPilotChat:
+    def __init__(self, root):
+        self.root = root
+        self.history = []
+        self.pending = queue.Queue()
+        self.busy = False
+
+        root.title("SchemaPilot")
+        root.geometry("820x660")
+        root.minsize(480, 400)
+        root.configure(background=BACKGROUND)
+
+        header = tk.Frame(root, background=INK, padx=20, pady=14)
+        header.pack(fill="x")
+        tk.Label(
+            header, text="SchemaPilot", font=("Segoe UI", 20, "bold"),
+            background=INK, foreground="white",
+        ).pack(anchor="w")
+
+        panel = tk.Frame(root, background=BACKGROUND)
+        panel.pack(fill="both", expand=True, padx=14, pady=(12, 0))
+
+        self.canvas = tk.Canvas(panel, background=BACKGROUND, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(panel, orient="vertical", command=self.canvas.yview)
+        scrollbar.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.canvas.configure(yscrollcommand=scrollbar.set)
+
+        self.messages = tk.Frame(self.canvas, background=BACKGROUND)
+        window_id = self.canvas.create_window((0, 0), window=self.messages, anchor="nw")
+        self.messages.bind("<Configure>", self.scroll_to_bottom)
+        self.canvas.bind(
+            "<Configure>",
+            lambda event: self.canvas.itemconfigure(window_id, width=event.width),
+        )
+
+        composer = ttk.Frame(root, padding=14)
+        composer.pack(fill="x")
+
+        self.status = tk.StringVar(value="Prêt")
+        ttk.Label(composer, textvariable=self.status).pack(anchor="w", pady=(0, 6))
+
+        self.entry = ttk.Entry(composer, font=("Segoe UI", 12))
+        self.entry.pack(side="left", fill="x", expand=True, ipady=6)
+        self.entry.bind("<Return>", self.send)
+
+        self.send_button = ttk.Button(composer, text="Envoyer", command=self.send)
+        self.send_button.pack(side="left", padx=(8, 0))
+        self.entry.focus_set()
+
+        self.add_message(
+            "SchemaPilot",
+            "Pose une question sur les commandes ou les réservations.",
+        )
+
+    def scroll_to_bottom(self, _event):
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        self.canvas.yview_moveto(1)
+
+    def add_message(self, author, text):
+        color = "#e5edff" if author == "Toi" else "white"
+        card = tk.Frame(self.messages, background=color, padx=14, pady=10)
+        card.pack(fill="x", padx=(0, 8), pady=(0, 10))
+
+        tk.Label(
+            card, text=author, background=color, foreground=ACCENT,
+            font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w")
+
+        body = tk.Label(
+            card, text=text, background=color, foreground=INK,
+            font=("Segoe UI", 11), justify="left", anchor="w",
+        )
+        body.pack(fill="x", pady=(4, 0))
+        card.bind(
+            "<Configure>",
+            lambda event: body.configure(wraplength=max(200, event.width - 28)),
+        )
+        return card
+
+    def add_answer(self, question, answer, queries):
+        card = self.add_message("SchemaPilot", answer)
+        actions = ttk.Frame(card)
+        actions.pack(fill="x", pady=(10, 0))
+
+        response_id = uuid4().hex
+        feedback_status = tk.StringVar()
+
+        def rate(rating):
+            try:
+                save_feedback(response_id, question, answer, queries, rating)
+            except sqlite3.Error as error:
+                messagebox.showerror("Avis non enregistré", str(error), parent=self.root)
+                return
+
+            label = "Réponse utile" if rating == "like" else "Réponse incorrecte"
+            feedback_status.set(f"{label} · avis enregistré")
+
+        ttk.Button(
+            actions, text="✓ Utile", command=lambda: rate("like"),
+        ).pack(side="left")
+        ttk.Button(
+            actions, text="✕ Incorrect", command=lambda: rate("dislike"),
+        ).pack(side="left", padx=6)
+        ttk.Label(actions, textvariable=feedback_status).pack(side="left")
+
+        if queries:
+            ttk.Button(
+                actions, text="Voir le SQL", command=lambda: self.show_sql(queries),
+            ).pack(side="right")
+
+    def show_sql(self, queries):
+        window = tk.Toplevel(self.root)
+        window.title("SQL généré")
+        window.geometry("650x340")
+
+        code = tk.Text(window, wrap="word", padx=12, pady=12)
+        code.pack(fill="both", expand=True)
+        code.insert(
+            "1.0",
+            "\n\n".join(f"[{database}]\n{query}" for database, query in queries.items()),
+        )
+        code.configure(state="disabled")
+
+    def send(self, _event=None):
+        question = self.entry.get().strip()
+        if self.busy or not question:
+            return
+
+        self.busy = True
+        self.entry.delete(0, "end")
+        self.send_button.configure(state="disabled")
+        self.status.set("SchemaPilot interroge les données…")
+        self.add_message("Toi", question)
+
+        threading.Thread(
+            target=self.run_question,
+            args=(question, list(self.history)),
+            daemon=True,
+        ).start()
+
+        self.root.after(75, self.poll_result)
+
+    def run_question(self, question, history):
+        try:
+            answer, queries, clarification = answer_question(question, history)
+        except Exception as error:
+            self.pending.put((question, str(error), None, None))
+        else:
+            self.pending.put((question, answer, queries, clarification))
+
+    def poll_result(self):
+        try:
+            question, answer, queries, clarification = self.pending.get_nowait()
+        except queue.Empty:
+            self.root.after(75, self.poll_result)
+            return
+
+        self.busy = False
+        self.send_button.configure(state="normal")
+        self.status.set("Prêt")
+        self.entry.focus_set()
+
+        if queries is None:
+            self.add_message("Erreur", answer)
+            return
+
+        self.add_answer(question, answer, queries)
+        self.history.append({"question": question, "clarification": clarification})
+        self.history = self.history[-4:]
+
+
+if __name__ == "__main__":
+    load_dotenv()
+    root = tk.Tk()
+    SchemaPilotChat(root)
+    root.mainloop()
