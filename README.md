@@ -1,22 +1,22 @@
 # SchemaPilot
 
-SchemaPilot est un assistant en ligne de commande qui transforme des questions en langage naturel en requêtes SQL pour PostgreSQL.
+SchemaPilot est un assistant local qui transforme des questions en langage naturel en requêtes SQL pour PostgreSQL. Il est disponible en ligne de commande (`app.py`) et avec une interface graphique (`gui.py`).
 
-Tu poses une question comme « Quel est le montant total des commandes ? ». SchemaPilot découvre la structure de la base, propose une requête SQL et te laisse la relire avant de l’exécuter. Sur la base de démonstration, le résultat attendu est **350,00 €**.
+Tu poses une question comme « Quel est le montant total des commandes ? ». SchemaPilot découvre la structure des bases, choisit la base pertinente, génère une requête SQL et affiche le résultat. Sur la base de démonstration, le résultat attendu est **350,00 €**.
 
 Le projet fonctionne en local, sans clé API ni abonnement. Il utilise Qwen2.5-Coder via Ollama pour générer le SQL.
 
 ## Comment ça fonctionne
 
-1. **Python lit le schéma PostgreSQL.** Il récupère les noms des tables, les noms et types des colonnes et les clés étrangères visibles dans le schéma `public`. Une clé étrangère indique comment relier deux tables, par exemple `orders.customer_id` et `customers.id`.
-2. **Ollama fait tourner le modèle sur ton PC.** Python lui transmet la question et la structure de la base. Le modèle propose du SQL ou demande une précision si la question est ambiguë.
-3. **PostgreSQL exécute le SQL après ta confirmation.** SchemaPilot se connecte avec un compte de lecture dédié et affiche jusqu’à 20 lignes de résultat dans le terminal.
+1. **Python lit les schémas PostgreSQL.** Il récupère les noms des tables, les noms et types des colonnes et les clés étrangères visibles dans le schéma `public` de `shop` et `reservations`. Une clé étrangère indique comment relier deux tables, par exemple `orders.customer_id` et `customers.id`.
+2. **Ollama fait tourner le modèle sur ton PC.** Python lui transmet la question et la structure des deux bases. Le modèle choisit une base, ou les deux si la question demande des résultats indépendants, puis propose du SQL ou demande une précision si la question est ambiguë.
+3. **PostgreSQL exécute le SQL en lecture seule.** SchemaPilot se connecte avec un compte de lecture dédié et affiche jusqu’à 20 lignes de résultat par base dans le terminal. Les requêtes ne font pas de jointure entre les bases.
 
 ## Prérequis
 
 - Windows avec PowerShell
-- [Python](https://www.python.org/downloads/windows/) pour exécuter `app.py`
-- [Docker Desktop](https://docs.docker.com/desktop/setup/install/windows-install/) pour lancer la base de démonstration
+- [Python](https://www.python.org/downloads/windows/) pour exécuter `app.py` ou `gui.py`
+- [Docker Desktop](https://docs.docker.com/desktop/setup/install/windows-install/) pour lancer les bases de démonstration
 - [Ollama](https://ollama.com/download/windows) pour faire tourner le modèle local
 
 ## Installation pas à pas
@@ -28,12 +28,13 @@ Ouvre le dossier `schema-pilot` dans VS Code, puis ouvre le terminal intégré.
 ```powershell
 Get-Location
 Test-Path .\init.sql -PathType Leaf
+Test-Path .\init-bookings.sql -PathType Leaf
 ```
 
 - `Get-Location` affiche le dossier courant. Le chemin doit se terminer par `schema-pilot`.
-- `Test-Path` vérifie que `init.sql` existe à cet endroit. `-PathType Leaf` vérifie qu’il s’agit d’un fichier. Le résultat attendu est `True`.
+- `Test-Path` vérifie que les deux scripts SQL existent à cet endroit. `-PathType Leaf` vérifie qu’il s’agit de fichiers. Les deux résultats attendus sont `True`.
 
-Cette vérification compte parce que Docker utilise le dossier courant pour retrouver `init.sql`.
+Cette vérification compte parce que Docker utilise le dossier courant pour retrouver les scripts SQL.
 
 ### 2. Installer les dépendances Python
 
@@ -58,7 +59,7 @@ ollama run qwen2.5-coder:7b "Réponds uniquement par OK"
 - `ollama pull` télécharge le modèle sur ton PC. Le premier téléchargement fait environ 4,7 Go.
 - `ollama run` envoie une question de test au modèle. S’il répond, tu peux passer à l’étape suivante.
 
-### 4. Démarrer PostgreSQL
+### 4. Démarrer PostgreSQL et initialiser les deux bases
 
 Ouvre Docker Desktop, attends le démarrage du moteur, puis lance :
 
@@ -68,7 +69,7 @@ docker info
 
 La section `Server` confirme que PowerShell arrive à communiquer avec le moteur Docker.
 
-Depuis le dossier `schema-pilot`, crée ensuite le conteneur de démonstration.
+Un seul conteneur PostgreSQL héberge les deux bases utilisées par l’application : `shop` et `reservations`. Depuis le dossier `schema-pilot`, crée d’abord le conteneur. Le montage de `init.sql` initialise automatiquement `shop`.
 
 ```powershell
 docker run --name schema-pilot-db `
@@ -86,18 +87,32 @@ docker run --name schema-pilot-db `
 | `-e POSTGRES_PASSWORD=demo_admin` | Définit le mot de passe de l’administrateur PostgreSQL pour la démo. SchemaPilot utilise le compte de lecture créé dans `init.sql`. |
 | `-e POSTGRES_DB=shop` | Crée la base `shop` lors de l’initialisation. |
 | `-p 127.0.0.1:55432:5432` | Relie le port `55432` de ton PC au port `5432` du conteneur. L’adresse `127.0.0.1` limite l’accès à ton PC. |
-| `--mount ...` | Rend ton fichier `init.sql` accessible au conteneur en lecture seule. PostgreSQL exécute ce fichier lors de l’initialisation d’une base vide. |
+| `--mount ...` | Rend ton fichier `init.sql` accessible au conteneur en lecture seule. PostgreSQL exécute ce fichier lors de l’initialisation de `shop`. |
 | `-d` | Lance le conteneur en arrière-plan et te rend la main dans PowerShell. |
 | `postgres:17` | Utilise l’image PostgreSQL version 17. |
 
 Le caractère `` ` `` en fin de ligne permet à PowerShell de lire le bloc comme une seule commande. Il doit être le dernier caractère de la ligne.
 
-Si le conteneur existe déjà et qu’il est arrêté, réutilise-le avec `docker start schema-pilot-db`. Le redémarrage conserve la base existante. `init.sql` est exécuté lors de sa première initialisation.
+Si le conteneur existe déjà et qu’il est arrêté, réutilise-le avec `docker start schema-pilot-db`. Le redémarrage conserve les deux bases existantes. Les scripts d’initialisation sont exécutés uniquement lors de la création d’une base vide.
+
+Après le démarrage initial, crée la base `reservations`, puis exécute son script. Cette étape ne doit être faite qu’une seule fois :
+
+```powershell
+docker exec -e PGPASSWORD=demo_admin schema-pilot-db `
+  createdb -h 127.0.0.1 -U postgres reservations
+
+Get-Content -Raw .\init-bookings.sql |
+  docker exec -i -e PGPASSWORD=demo_admin schema-pilot-db `
+    psql -h 127.0.0.1 -U postgres -d reservations
+```
+
+`init-bookings.sql` ne recrée pas le rôle `schema_pilot_reader` : il utilise celui créé par `init.sql` dans `shop`.
 
 Vérifie ensuite que le compte de lecture accède aux données.
 
 ```powershell
 docker exec -e PGPASSWORD=demo_reader schema-pilot-db psql -h 127.0.0.1 -U schema_pilot_reader -d shop -c "SELECT * FROM customers;"
+docker exec -e PGPASSWORD=demo_reader schema-pilot-db psql -h 127.0.0.1 -U schema_pilot_reader -d reservations -c "SELECT * FROM bookings;"
 ```
 
 - `docker exec` lance une commande dans le conteneur déjà démarré. Ici, il lance `psql`, le client en ligne de commande de PostgreSQL.
@@ -105,7 +120,9 @@ docker exec -e PGPASSWORD=demo_reader schema-pilot-db psql -h 127.0.0.1 -U schem
 - `-h 127.0.0.1`, `-U schema_pilot_reader` et `-d shop` indiquent respectivement l’hôte, l’utilisateur et la base. Ici, `psql` s’exécute dans le conteneur, donc l’adresse désigne le conteneur lui-même.
 - `-c "SELECT * FROM customers;"` exécute la requête puis quitte `psql`.
 
-Tu dois voir **Alice** et **Karim**. Si PostgreSQL refuse la connexion juste après le démarrage, attends quelques secondes et relance le test.
+- La première commande doit afficher **Alice** et **Karim**.
+- La deuxième commande doit afficher les quatre réservations de la base `reservations`.
+- Si PostgreSQL refuse la connexion juste après le démarrage, attends quelques secondes et relance les tests.
 
 ### 5. Configurer `.env`
 
@@ -116,7 +133,7 @@ DATABASE_URL=postgresql://schema_pilot_reader:demo_reader@127.0.0.1:55432/shop
 OLLAMA_MODEL=qwen2.5-coder:7b
 ```
 
-- `DATABASE_URL` indique à Python le compte de lecture, son mot de passe, l’adresse `127.0.0.1`, le port `55432` et la base `shop`.
+- `DATABASE_URL` indique à Python le compte de lecture, son mot de passe, l’adresse `127.0.0.1` et le port `55432`. Le chemin `/shop` est conservé dans cette URL, mais SchemaPilot remplace le nom de base lors de la connexion pour interroger successivement `shop` et `reservations`.
 - `OLLAMA_MODEL` indique quel modèle local utiliser pour générer le SQL.
 
 Ajoute ces lignes à `.gitignore` pour garder la configuration locale, l’environnement Python et le cache hors du dépôt.
@@ -130,6 +147,8 @@ __pycache__/
 Tu peux vérifier que Git ignore `.env` avec `git check-ignore .env`. Le résultat attendu est `.env`.
 
 ### 6. Lancer SchemaPilot
+
+#### Mode terminal
 
 ```powershell
 .\.venv\Scripts\python.exe app.py
@@ -152,9 +171,19 @@ FROM public.orders;
 
 `FROM public.orders` désigne la table à lire. `SUM(amount_eur)` additionne le montant de toutes les commandes et `AS total_amount_eur` donne un nom à la colonne du résultat.
 
-Relis le SQL, puis tape `o` pour l’exécuter. Le résultat attendu est **350,00 €**. Python peut l’afficher sous la forme `Decimal('350.00')`, qui représente le montant avec une précision décimale.
+Le terminal indique la base ciblée entre crochets, par exemple `SQL exécuté [shop]`. Le résultat attendu est **350,00 €**. Python peut l’afficher sous la forme `Decimal('350.00')`, qui représente le montant avec une précision décimale.
 
-Le script traite une question par lancement. Quand tu retrouves l’invite PowerShell `PS ...>`, relance `app.py` pour poser une autre question.
+Tu peux poser plusieurs questions dans le même lancement. Saisis `/quit` pour quitter et retrouver l’invite PowerShell `PS ...>`.
+
+#### Interface graphique
+
+Pour ouvrir la fenêtre SchemaPilot :
+
+```powershell
+.\.venv\Scripts\python.exe gui.py
+```
+
+La GUI se connecte aux mêmes bases `shop` et `reservations` que le mode terminal. Elle affiche le résultat de chaque base séparément, permet d’ouvrir le bouton **Voir le SQL** pour consulter les requêtes générées et propose les boutons **Utile** et **Incorrect** pour enregistrer un avis local dans `feedback.sqlite3`.
 
 ## Questions à tester
 
@@ -165,8 +194,11 @@ Le script traite une question par lancement. Quand tu retrouves l’invite Power
 | Quel client a dépensé le plus ? | Alice |
 | Quel client a dépensé le plus et combien a-t-il dépensé ? | Alice, 200,00 € |
 | Quel est le meilleur client ? | Idéalement, une demande de précision sur le critère |
+| Combien y a-t-il de réservations ? | 4 |
+| Quelle chambre a reçu le plus de réservations ? | Lotus, 3 |
+| Combien y a-t-il de commandes et de réservations ? | 3 commandes et 4 réservations, avec un résultat pour chaque base |
 
-Deux requêtes différentes peuvent donner le même résultat. La dernière question permet de tester si le modèle demande de choisir entre des critères comme le montant dépensé et le nombre de commandes.
+Deux requêtes différentes peuvent donner le même résultat. Les questions sur les commandes utilisent `shop`, celles sur les réservations utilisent `reservations`. Une question qui demande deux décomptes indépendants peut produire une requête dans chaque base.
 
 ## Relancer le projet plus tard
 
@@ -177,20 +209,22 @@ docker start schema-pilot-db
 .\.venv\Scripts\python.exe app.py
 ```
 
-La première commande redémarre la base existante. La deuxième ouvre l’invite SchemaPilot. Si le conteneur tourne déjà, lance directement la deuxième commande.
+La première commande redémarre le conteneur qui contient les bases `shop` et `reservations`. La deuxième ouvre l’invite SchemaPilot. Pour relancer la GUI, utilise `.\.venv\Scripts\python.exe gui.py` à la place de `app.py`. Si le conteneur tourne déjà, lance directement l’interface choisie.
 
 ## Dépannage
 
 | Symptôme | Solution |
 | --- | --- |
 | `failed to connect to the docker API` ou `docker_engine` introuvable | Ouvre Docker Desktop, attends le démarrage du moteur et relance `docker info`. |
-| Docker cherche `C:\WINDOWS\system32\init.sql` | Ouvre le terminal dans `schema-pilot`, puis vérifie que `Test-Path .\init.sql -PathType Leaf` affiche `True`. |
+| Docker cherche `C:\WINDOWS\system32\init.sql` ou `init-bookings.sql` | Ouvre le terminal dans `schema-pilot`, puis vérifie que les deux commandes `Test-Path` de l’étape 1 affichent `True`. |
 | Le nom `schema-pilot-db` est déjà utilisé | Réutilise le conteneur existant avec `docker start schema-pilot-db`. |
-| PostgreSQL refuse toujours la connexion | Lance `docker logs schema-pilot-db` pour lire les messages de démarrage et vérifier si `init.sql` s’est exécuté correctement. |
+| La base `reservations` est introuvable | Crée-la avec `createdb`, puis exécute `init-bookings.sql` comme indiqué à l’étape 4. |
+| PostgreSQL refuse toujours la connexion | Lance `docker logs schema-pilot-db` pour lire les messages de démarrage et vérifie que `init.sql` et `init-bookings.sql` ont bien été exécutés. |
 | Ollama refuse la connexion | Ouvre Ollama et teste `ollama run qwen2.5-coder:7b "Réponds uniquement par OK"`. |
 | Python signale une variable manquante | Vérifie que `.env` est à côté de `app.py` et contient `DATABASE_URL` et `OLLAMA_MODEL`. |
+| La GUI ne s’ouvre pas | Lance `gui.py` avec le Python de `.venv` et vérifie que Python inclut Tkinter. Pour tester le terminal, lance `app.py`. |
 | PowerShell affiche `Le terme « Quel » n'est pas reconnu` | Relance `app.py` et saisis ta question après `SchemaPilot >`. |
 
 ## Périmètre
 
-Cette première version prend en charge PostgreSQL et découvre le schéma `public` à l’exécution. Elle utilise un compte de lecture dédié, une transaction en lecture seule et une confirmation manuelle avant d’exécuter le SQL généré. Pour prendre en main le projet, utilise les données fictives fournies dans `init.sql`.
+Cette première version prend en charge PostgreSQL et découvre à l’exécution le schéma `public` des bases `shop` et `reservations`. Elle utilise un compte de lecture dédié et une transaction en lecture seule. Pour prendre en main le projet, utilise les données fictives fournies dans `init.sql` et `init-bookings.sql`. Les deux interfaces appliquent les mêmes règles : une requête `SELECT` par base au maximum, sans jointure entre bases.

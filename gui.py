@@ -1,12 +1,13 @@
 import json
 import os
 import queue
+import re
 import sqlite3
 import threading
 import tkinter as tk
 from contextlib import closing
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import messagebox, simpledialog, ttk
 from uuid import uuid4
 
 import psycopg
@@ -21,10 +22,17 @@ DATABASES = {
         "Boutique : clients, commandes et montants en euros. "
         "Pour calculer les dépenses d'un client, relie orders.customer_id "
         "à customers.id, filtre sur customers.name et additionne orders.amount_eur."
+        "Le nom enregistré peut être un prénom seul, comme Karim. "
+        "Recherche le nom donné dans customers.name. Demande une précision "
+        "uniquement si plusieurs clients correspondent. "
     ),
     "reservations": (
         "Hôtel : voyageurs, chambres et réservations. "
         "Relie bookings.room_id à rooms.id pour compter les réservations par chambre."
+        "Pour identifier une chambre dans la réponse, affiche rooms.name. "
+        "Si une chambre est nommée, filtre sur rooms.name. "
+        "Pour une question combinée avec la boutique, applique les filtres "
+        "clients à shop et les filtres chambres à reservations. "
     ),
 }
 
@@ -33,6 +41,48 @@ BACKGROUND = "#f3f5fa"
 INK = "#152238"
 ACCENT = "#254fc2"
 
+def find_feedback_examples(question, schemas):
+    if not FEEDBACK_PATH.exists():
+        return []
+
+    def words(text):
+        return set(re.findall(r"\w+", text.casefold()))
+
+    question_words = words(question)
+    examples = []
+
+    with closing(sqlite3.connect(FEEDBACK_PATH)) as connection:
+        table_exists = connection.execute("""
+            SELECT 1 FROM sqlite_master
+            WHERE type = 'table' AND name = 'feedback'
+        """).fetchone()
+
+        if not table_exists:
+            return []
+
+        records = connection.execute("""
+            SELECT question, queries_json
+            FROM feedback
+            WHERE rating = 'like'
+            ORDER BY updated_at DESC, rowid DESC
+            LIMIT 100
+        """).fetchall()
+
+    for previous_question, queries_json in records:
+        previous_words = words(previous_question)
+        common = question_words & previous_words
+        score = len(common) / max(len(question_words | previous_words), 1)
+        if len(common) < 2 or score < 0.25:
+            continue
+
+        queries = json.loads(queries_json)
+        if not queries or any(database not in schemas for database in queries):
+            continue
+
+        examples.append((score, {"question": previous_question, "queries": queries}))
+
+    examples.sort(key=lambda item: item[0], reverse=True)
+    return [example for _, example in examples[:3]]
 
 def answer_question(question, history):
     database_url = os.environ["DATABASE_URL"]
@@ -52,7 +102,14 @@ def answer_question(question, history):
                 **read_schema(connection),
             }
 
-    clarification, queries = ask_ollama(question, schemas, history, model)
+    for database, schema in schemas.items():
+        tables = sorted({column["table_name"] for column in schema["columns"]})
+        print(f"{database} : {', '.join(tables)}")
+
+    examples = find_feedback_examples(question, schemas)
+    clarification, queries = ask_ollama(
+        question, schemas, history, model, examples=examples
+    )
     if clarification:
         return clarification, queries, clarification
 
@@ -203,6 +260,19 @@ class SchemaPilotChat:
             label = "Réponse utile" if rating == "like" else "Réponse incorrecte"
             feedback_status.set(f"{label} · avis enregistré")
 
+            if rating == "dislike":
+                correction = simpledialog.askstring(
+                    "Corriger la réponse",
+                    "Qu’est-ce qui est incorrect ?",
+                    parent=self.root,
+                )
+                if correction and correction.strip():
+                    self.entry.delete(0, "end")
+                    self.entry.insert(
+                        0, f"{question} — Précision : {correction.strip()}"
+                    )
+                    self.entry.focus_set()
+
         ttk.Button(
             actions, text="✓ Utile", command=lambda: rate("like"),
         ).pack(side="left")
@@ -240,9 +310,11 @@ class SchemaPilotChat:
         self.status.set("SchemaPilot interroge les données…")
         self.add_message("Toi", question)
 
+        history = [] if " — Précision : " in question else list(self.history)
+
         threading.Thread(
             target=self.run_question,
-            args=(question, list(self.history)),
+            args=(question, history),
             daemon=True,
         ).start()
 

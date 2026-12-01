@@ -34,14 +34,24 @@ def read_schema(connection):
     return {"columns": columns, "foreign_keys": foreign_keys}
 
 
-def ask_ollama(question, schemas, history, model):
+def ask_ollama(question, schemas, history, model, examples=None):
     instructions = """
 Tu es SchemaPilot, un assistant PostgreSQL.
 Choisis une ou plusieurs bases en utilisant leur description et leur schéma.
 Par exemple, le mot « boutique » désigne la base shop. Il n'a pas besoin
 d'apparaître dans un nom de table. Utilise ensuite les tables et colonnes
 de la base choisie pour construire la requête.
-L'historique sert à comprendre les références des questions de suivi.
+Les schémas du message actuel sont lus directement depuis PostgreSQL.
+Vérifie les tables et colonnes fournies avant de conclure qu'il manque une donnée.
+Si le schéma permet de répondre, génère le SQL sans demander de confirmation.
+Les anciennes réponses peuvent contenir des erreurs. Utilise l'historique
+uniquement pour comprendre les références des questions de suivi.
+
+Les exemples validés par l'utilisateur peuvent t'aider à interpréter
+la demande et à construire le SQL. Utilise uniquement les exemples
+pertinents et compatibles avec les schémas actuels.
+La question actuelle et ses précisions priment sur les exemples.
+Adapte les noms, dates et filtres à la demande actuelle.
 
 Réponds avec un objet JSON contenant exactement deux champs :
 - "clarification" : null ou une question de clarification en français.
@@ -71,6 +81,7 @@ Renvoie les requêtes sous forme de texte SQL brut, sans balises Markdown.
                         "question": question,
                         "schemas": schemas,
                         "history": history,
+                        "examples_validated_by_user": examples or [],
                     },
                     ensure_ascii=False,
                 ),
@@ -99,13 +110,17 @@ def parse_plan(content, schemas):
     clarification = plan.get("clarification")
     queries = plan.get("queries")
 
-    if not isinstance(queries, dict):
-        raise ValueError("Le plan doit contenir un objet queries.")
-
     if clarification is not None:
-        if not isinstance(clarification, str) or not clarification.strip() or queries:
+        if not isinstance(clarification, str) or not clarification.strip():
             raise ValueError("La réponse de clarification est invalide.")
+        if queries is not None and queries != {}:
+            raise ValueError("Une clarification seule ne doit pas contenir de SQL.")
         return clarification.strip(), {}
+
+    if not isinstance(queries, dict):
+        raise ValueError(
+            "Ollama n'a fourni ni requête SQL valide ni question de clarification."
+        )
 
     if not queries:
         raise ValueError("Ollama n'a proposé aucune requête.")
