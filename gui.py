@@ -17,9 +17,11 @@ from psycopg.rows import dict_row
 from app import (
     ask_ollama,
     enrich_rows,
+    filter_schemas,
     format_answer,
     friendly_database_name,
     read_schema,
+    validate_query_scope,
 )
 
 
@@ -91,10 +93,9 @@ def find_feedback_examples(question, schemas):
     examples.sort(key=lambda item: item[0], reverse=True)
     return [example for _, example in examples[:3]]
 
-def answer_question(question, history):
-    database_url = os.environ["DATABASE_URL"]
-    model = os.environ["OLLAMA_MODEL"]
 
+def load_schemas():
+    database_url = os.environ["DATABASE_URL"]
     schemas = {}
     for database, description in DATABASES.items():
         with psycopg.connect(
@@ -108,6 +109,22 @@ def answer_question(question, history):
                 "description": description,
                 **read_schema(connection),
             }
+    return schemas
+
+
+def answer_question(question, history, selection=None):
+    database_url = os.environ["DATABASE_URL"]
+    model = os.environ["OLLAMA_MODEL"]
+
+    full_schemas = load_schemas()
+    schemas = filter_schemas(full_schemas, selection)
+    if not any(schema["columns"] for schema in schemas.values()):
+        return (
+            "Le périmètre est vide. Sélectionne au moins une table et une colonne.",
+            {},
+            None,
+            [],
+        )
 
     examples = find_feedback_examples(question, schemas)
     clarification, queries, options = ask_ollama(
@@ -120,6 +137,7 @@ def answer_question(question, history):
     errors = []
     for database, query in queries.items():
         try:
+            validate_query_scope(query, full_schemas[database], schemas[database])
             with psycopg.connect(
                 database_url,
                 dbname=database,
@@ -133,7 +151,14 @@ def answer_question(question, history):
                     cursor.execute(query)
                     rows = cursor.fetchmany(20)
                 rows = enrich_rows(connection, database, question, rows)
-        except psycopg.Error as error:
+        except ValueError as error:
+            errors.append(
+                f"{friendly_database_name(database)} : le périmètre actuel ne contient "
+                "pas toutes les informations nécessaires. Sélectionne la table ou "
+                "la colonne manquante dans le bouton Périmètre."
+            )
+            continue
+        except psycopg.Error:
             errors.append(
                 f"{friendly_database_name(database)} : je n’ai pas pu lire les données. "
                 "Vérifie que PostgreSQL est démarré."
@@ -175,6 +200,7 @@ class SchemaPilotChat:
         self.history = []
         self.pending = queue.Queue()
         self.busy = False
+        self.scope_selection = None
 
         root.title("SchemaPilot")
         root.geometry("820x660")
@@ -211,6 +237,15 @@ class SchemaPilotChat:
         self.status = tk.StringVar(value="Prêt")
         ttk.Label(composer, textvariable=self.status).pack(anchor="w", pady=(0, 6))
 
+        toolbar = ttk.Frame(composer)
+        toolbar.pack(fill="x", pady=(0, 6))
+        self.scope_button = ttk.Button(
+            toolbar,
+            text="Périmètre : tout le schéma",
+            command=self.open_scope_selector,
+        )
+        self.scope_button.pack(side="left")
+
         self.entry = ttk.Entry(composer, font=("Segoe UI", 12))
         self.entry.pack(side="left", fill="x", expand=True, ipady=6)
         self.entry.bind("<Return>", self.send)
@@ -227,6 +262,165 @@ class SchemaPilotChat:
     def scroll_to_bottom(self, _event):
         self.canvas.configure(scrollregion=self.canvas.bbox("all"))
         self.canvas.yview_moveto(1)
+
+    def selected_scope_summary(self, selection):
+        tables = sum(len(table_columns) for table_columns in selection.values())
+        columns = sum(
+            len(columns)
+            for table_columns in selection.values()
+            for columns in table_columns.values()
+        )
+        return f"Périmètre : {tables} table(s) / {columns} colonne(s)"
+
+    def open_scope_selector(self):
+        if self.busy:
+            return
+
+        try:
+            schemas = load_schemas()
+        except (KeyError, psycopg.Error) as error:
+            messagebox.showerror(
+                "Périmètre indisponible",
+                f"Impossible de lire la structure des bases : {error}",
+                parent=self.root,
+            )
+            return
+
+        if self.scope_selection is None:
+            self.scope_selection = {
+                database: {
+                    table_name: [
+                        column["column_name"]
+                        for column in schema["columns"]
+                        if column["table_name"] == table_name
+                    ]
+                    for table_name in sorted(
+                        {column["table_name"] for column in schema["columns"]}
+                    )
+                }
+                for database, schema in schemas.items()
+            }
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Périmètre d’analyse")
+        dialog.geometry("620x600")
+        dialog.minsize(500, 420)
+        dialog.transient(self.root)
+
+        ttk.Label(
+            dialog,
+            text=(
+                "Choisis les tables et colonnes que SchemaPilot pourra utiliser. "
+                "Les éléments décochés seront exclus des requêtes."
+            ),
+            wraplength=570,
+            justify="left",
+        ).pack(anchor="w", padx=14, pady=(14, 8))
+
+        notebook = ttk.Notebook(dialog)
+        notebook.pack(fill="both", expand=True, padx=14, pady=(0, 10))
+
+        table_vars = {}
+        column_vars = {}
+
+        def set_table(database, table_name):
+            value = table_vars[database][table_name].get()
+            for variable in column_vars[database][table_name].values():
+                variable.set(value)
+
+        def sync_table(database, table_name):
+            variables = column_vars[database][table_name].values()
+            table_vars[database][table_name].set(
+                bool(variables) and all(variable.get() for variable in variables)
+            )
+
+        for database, schema in schemas.items():
+            tab = ttk.Frame(notebook, padding=10)
+            notebook.add(tab, text=friendly_database_name(database))
+            table_vars[database] = {}
+            column_vars[database] = {}
+
+            tables = sorted({column["table_name"] for column in schema["columns"]})
+            for table_name in tables:
+                table_frame = ttk.LabelFrame(tab, text=table_name, padding=8)
+                table_frame.pack(fill="x", pady=(0, 8))
+
+                selected_columns = set(
+                    self.scope_selection.get(database, {}).get(table_name, [])
+                )
+                table_var = tk.BooleanVar(
+                    value=bool(selected_columns)
+                    and selected_columns == {
+                        column["column_name"]
+                        for column in schema["columns"]
+                        if column["table_name"] == table_name
+                    }
+                )
+                table_vars[database][table_name] = table_var
+                ttk.Checkbutton(
+                    table_frame,
+                    text="Sélectionner toute la table",
+                    variable=table_var,
+                    command=lambda db=database, table=table_name: set_table(db, table),
+                ).pack(anchor="w")
+
+                column_vars[database][table_name] = {}
+                for column in schema["columns"]:
+                    if column["table_name"] != table_name:
+                        continue
+                    column_var = tk.BooleanVar(
+                        value=column["column_name"] in selected_columns
+                    )
+                    column_vars[database][table_name][column["column_name"]] = column_var
+                    ttk.Checkbutton(
+                        table_frame,
+                        text=f"{column['column_name']} ({column['data_type']})",
+                        variable=column_var,
+                        command=lambda db=database, table=table_name: sync_table(db, table),
+                    ).pack(anchor="w", padx=(22, 0))
+
+        actions = ttk.Frame(dialog, padding=(14, 0, 14, 14))
+        actions.pack(fill="x")
+
+        def set_all(value):
+            for database in column_vars:
+                for table_name, variables in column_vars[database].items():
+                    table_vars[database][table_name].set(value)
+                    for variable in variables.values():
+                        variable.set(value)
+
+        def apply_selection():
+            self.scope_selection = {
+                database: {
+                    table_name: [
+                        column_name
+                        for column_name, variable in variables.items()
+                        if variable.get()
+                    ]
+                    for table_name, variables in tables.items()
+                    if any(variable.get() for variable in variables.values())
+                }
+                for database, tables in column_vars.items()
+            }
+            self.scope_button.configure(
+                text=self.selected_scope_summary(self.scope_selection)
+            )
+            self.history = []
+            self.status.set("Périmètre mis à jour")
+            dialog.destroy()
+
+        ttk.Button(actions, text="Tout sélectionner", command=lambda: set_all(True)).pack(
+            side="left"
+        )
+        ttk.Button(actions, text="Tout désélectionner", command=lambda: set_all(False)).pack(
+            side="left", padx=(6, 0)
+        )
+        ttk.Button(actions, text="Annuler", command=dialog.destroy).pack(
+            side="right", padx=(6, 0)
+        )
+        ttk.Button(actions, text="Appliquer", command=apply_selection).pack(side="right")
+
+        dialog.grab_set()
 
     def add_message(self, author, text):
         color = "#e5edff" if author == "Toi" else "white"
@@ -391,15 +585,17 @@ class SchemaPilotChat:
 
         threading.Thread(
             target=self.run_question,
-            args=(question, history),
+            args=(question, history, self.scope_selection),
             daemon=True,
         ).start()
 
         self.root.after(75, self.poll_result)
 
-    def run_question(self, question, history):
+    def run_question(self, question, history, selection):
         try:
-            answer, queries, clarification, options = answer_question(question, history)
+            answer, queries, clarification, options = answer_question(
+                question, history, selection
+            )
         except Exception as error:
             self.pending.put((question, str(error), None, None, []))
         else:

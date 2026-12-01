@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from contextlib import ExitStack
 from decimal import Decimal
 from urllib.error import URLError
@@ -192,6 +193,120 @@ def read_schema(connection):
     return {"columns": columns, "foreign_keys": foreign_keys}
 
 
+def filter_schemas(schemas, selection):
+    """Limite les schémas aux tables et colonnes choisies par l'utilisateur."""
+    if selection is None:
+        return schemas
+
+    filtered = {}
+    for database, schema in schemas.items():
+        database_selection = selection.get(database, {})
+        selected_columns = {
+            (table_name, column_name)
+            for table_name, columns in database_selection.items()
+            for column_name in columns
+        }
+        selected_tables = {table_name for table_name, _ in selected_columns}
+        columns = [
+            column
+            for column in schema["columns"]
+            if (column["table_name"], column["column_name"]) in selected_columns
+        ]
+
+        foreign_keys = []
+        for foreign_key in schema["foreign_keys"]:
+            referenced = re.search(
+                r"REFERENCES\s+(?:public\.)?([A-Za-z_]\w*)",
+                foreign_key["definition"],
+                re.IGNORECASE,
+            )
+            if (
+                foreign_key["table_name"] in selected_tables
+                and referenced
+                and referenced.group(1) in selected_tables
+            ):
+                foreign_keys.append(foreign_key)
+
+        filtered[database] = {
+            "description": (
+                f"{schema.get('description', '')} "
+                f"Périmètre autorisé : {', '.join(sorted(selected_tables)) or 'aucune table'}."
+            ),
+            "columns": columns,
+            "foreign_keys": foreign_keys,
+        }
+    return filtered
+
+
+def validate_query_scope(query, full_schema, selected_schema):
+    """Refuse une requête qui sort du périmètre de tables ou colonnes choisi."""
+    if not re.match(r"^\s*SELECT\b", query, re.IGNORECASE):
+        raise ValueError("Seules les requêtes de lecture SELECT sont autorisées.")
+
+    full_columns = {}
+    selected_columns = {}
+    for column in full_schema["columns"]:
+        full_columns.setdefault(column["table_name"], set()).add(
+            column["column_name"]
+        )
+    for column in selected_schema["columns"]:
+        selected_columns.setdefault(column["table_name"], set()).add(
+            column["column_name"]
+        )
+
+    allowed_tables = set(selected_columns)
+    table_aliases = {}
+    table_pattern = re.compile(
+        r"\b(?:FROM|JOIN)\s+(?:public\.)?([A-Za-z_]\w*)"
+        r"(?:\s+(?:AS\s+)?([A-Za-z_]\w*))?",
+        re.IGNORECASE,
+    )
+    sql_keywords = {
+        "as", "on", "where", "join", "left", "right", "inner", "outer",
+        "full", "cross", "group", "order", "limit", "offset", "having",
+        "union", "except", "intersect",
+    }
+
+    for match in table_pattern.finditer(query):
+        table_name = match.group(1).lower()
+        alias = (match.group(2) or "").lower()
+        if table_name not in {table.lower() for table in allowed_tables}:
+            raise ValueError(
+                f"La requête utilise la table « {table_name} », qui n'est pas sélectionnée."
+            )
+        table_aliases[table_name] = table_name
+        if alias and alias not in sql_keywords:
+            table_aliases[alias] = table_name
+
+    cleaned_query = re.sub(r"'(?:''|[^'])*'", "", query)
+    for qualifier, column_name in re.findall(
+        r"\b([A-Za-z_]\w*)\.([A-Za-z_]\w*)\b", cleaned_query
+    ):
+        qualifier = qualifier.lower()
+        column_name = column_name.lower()
+        if qualifier == "public":
+            continue
+        table_name = table_aliases.get(qualifier)
+        if table_name and column_name not in {
+            column.lower() for column in selected_columns.get(table_name, set())
+        }:
+            raise ValueError(
+                f"La colonne « {column_name} » n'est pas sélectionnée pour « {table_name} »."
+            )
+
+    excluded_columns = {
+        column.lower()
+        for table_name, columns in full_columns.items()
+        if table_name in allowed_tables
+        for column in columns - selected_columns.get(table_name, set())
+    }
+    for column_name in excluded_columns:
+        if re.search(rf"\b{re.escape(column_name)}\b", cleaned_query, re.IGNORECASE):
+            raise ValueError(
+                f"La requête utilise la colonne « {column_name} », qui n'est pas sélectionnée."
+            )
+
+
 def ask_ollama(question, schemas, history, model, examples=None):
     instructions = """
 Tu es SchemaPilot, un assistant PostgreSQL.
@@ -202,6 +317,9 @@ de la base choisie pour construire la requête.
 Les schémas du message actuel sont lus directement depuis PostgreSQL.
 Vérifie les tables et colonnes fournies avant de conclure qu'il manque une donnée.
 Si le schéma permet de répondre, génère le SQL sans demander de confirmation.
+Le schéma fourni représente un périmètre volontairement choisi par l'utilisateur.
+N'utilise jamais une table ou une colonne absente de ce schéma. Si elle est
+nécessaire, demande à l'utilisateur d'élargir le périmètre.
 Les anciennes réponses peuvent contenir des erreurs. Utilise l'historique
 uniquement pour comprendre les références des questions de suivi.
 

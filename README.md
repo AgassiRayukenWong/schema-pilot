@@ -185,6 +185,8 @@ Pour ouvrir la fenêtre SchemaPilot :
 
 La GUI se connecte aux mêmes bases `shop` et `reservations` que le mode terminal. Les réponses sont reformulées en langage courant et masquent les noms de tables et les identifiants techniques quand ils ne sont pas utiles. Le texte des messages et du SQL peut être sélectionné avec la souris puis copié avec `Ctrl+C`. Les boutons **Utile** et **Incorrect** enregistrent un avis local dans `feedback.sqlite3`. Quand une précision est réellement nécessaire, SchemaPilot affiche des choix cliquables formulés en mots simples.
 
+Le bouton **Périmètre : tout le schéma** permet de choisir précisément les tables et colonnes utilisables par l’assistant. Le panneau contient un onglet par base, avec les cases à cocher des tables et de leurs colonnes. Les éléments décochés ne sont ni transmis au modèle ni autorisés dans la requête exécutée. Modifier le périmètre réinitialise l’historique de conversation pour éviter les références à des colonnes précédemment exclues.
+
 ## Questions à tester
 
 | Question | Résultat attendu |
