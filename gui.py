@@ -238,16 +238,48 @@ class SchemaPilotChat:
             font=("Segoe UI", 10, "bold"),
         ).pack(anchor="w")
 
-        body = tk.Label(
-            card, text=text, background=color, foreground=INK,
-            font=("Segoe UI", 11), justify="left", anchor="w",
-        )
+        body = self.add_selectable_text(card, text, color, auto_size=True)
         body.pack(fill="x", pady=(4, 0))
-        card.bind(
-            "<Configure>",
-            lambda event: body.configure(wraplength=max(200, event.width - 28)),
-        )
         return card
+
+    def add_selectable_text(self, parent, text, background, auto_size=False):
+        estimated_lines = max(
+            1,
+            sum(max(1, (len(line) + 54) // 55) for line in text.splitlines()),
+        ) if text else 1
+        body = tk.Text(
+            parent,
+            wrap="word",
+            height=estimated_lines if auto_size else 1,
+            background=background,
+            foreground=INK,
+            font=("Segoe UI", 11),
+            relief="flat",
+            borderwidth=0,
+            highlightthickness=0,
+            padx=0,
+            pady=0,
+            exportselection=False,
+        )
+        body.insert("1.0", text)
+        body.bind("<KeyPress>", self.handle_text_key)
+        return body
+
+    def handle_text_key(self, event):
+        if event.state & 0x4 and event.keysym.lower() == "c":
+            return self.copy_selection(event)
+        if event.state & 0x4 and event.keysym.lower() == "a":
+            event.widget.tag_add("sel", "1.0", "end-1c")
+            return "break"
+        return "break"
+
+    def copy_selection(self, event):
+        try:
+            selected = event.widget.get("sel.first", "sel.last")
+        except tk.TclError:
+            return "break"
+        self.copy_text(selected)
+        return "break"
 
     def add_answer(self, question, answer, queries, options):
         card = self.add_message("SchemaPilot", answer)
@@ -271,6 +303,7 @@ class SchemaPilotChat:
                     text=option,
                     command=lambda value=option: self.send_option(question, value),
                 ).pack(side="left", padx=(0, 6))
+
             return
 
         actions = ttk.Frame(card)
@@ -315,6 +348,13 @@ class SchemaPilotChat:
                 actions, text="Voir le SQL", command=lambda: self.show_sql(queries),
             ).pack(side="right")
 
+    def copy_text(self, text):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.root.update()
+        self.status.set("Texte copié")
+        self.root.after(2000, lambda: self.status.set("Prêt"))
+
     def send_option(self, question, option):
         if self.busy:
             return
@@ -328,13 +368,13 @@ class SchemaPilotChat:
         window.title("SQL généré")
         window.geometry("650x340")
 
-        code = tk.Text(window, wrap="word", padx=12, pady=12)
+        code = self.add_selectable_text(window, "", "white")
+        code.configure(padx=12, pady=12)
         code.pack(fill="both", expand=True)
-        code.insert(
-            "1.0",
-            "\n\n".join(f"[{database}]\n{query}" for database, query in queries.items()),
+        sql_text = "\n\n".join(
+            f"[{database}]\n{query}" for database, query in queries.items()
         )
-        code.configure(state="disabled")
+        code.insert("1.0", sql_text)
 
     def send(self, _event=None):
         question = self.entry.get().strip()
