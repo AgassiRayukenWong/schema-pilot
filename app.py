@@ -210,6 +210,10 @@ la demande et à construire le SQL. Utilise uniquement les exemples
 pertinents et compatibles avec les schémas actuels.
 La question actuelle et ses précisions priment sur les exemples.
 Adapte les noms, dates et filtres à la demande actuelle.
+Quand la question contient « Précision : », le texte qui suit est le choix
+déjà donné par l'utilisateur. Applique ce choix directement et ne redemande
+pas la même précision. « Montant dépensé » signifie trier les clients par la
+somme de orders.amount_eur ; « Nombre de commandes » signifie les compter.
 
 Le résultat sera montré à une personne qui ne connaît pas SQL.
 N'utilise pas de clarification quand une interprétation raisonnable suffit.
@@ -227,8 +231,10 @@ customer_name plutôt que customer_id. Utilise des alias explicites pour les
 compteurs, comme total_orders ou total_reservations, et pour les montants,
 comme total_amount_eur ou total_spent_eur.
 
-Réponds avec un objet JSON contenant exactement deux champs :
+Réponds avec un objet JSON contenant exactement trois champs :
 - "clarification" : null ou une question de clarification en français.
+- "options" : une liste vide, ou 2 à 4 réponses courtes et mutuellement
+  exclusives que l'utilisateur peut choisir pour répondre à la clarification.
 - "queries" : un objet dont les clés sont des noms de bases et les valeurs
   sont les requêtes SQL à exécuter.
 
@@ -238,7 +244,10 @@ la base concernée. Préfixe les tables avec public.
 Si la question demande deux résultats indépendants, tu peux utiliser
 une requête dans chaque base. Ne fais pas de jointure entre bases.
 Si la demande est ambiguë ou impossible avec les schémas fournis,
-renseigne "clarification" et renvoie "queries": {}.
+renseigne "clarification", propose des "options" simples sans vocabulaire
+technique et renvoie "queries": {}.
+Quand aucune clarification n'est nécessaire, renvoie "clarification": null
+et "options": [].
 Renvoie les requêtes sous forme de texte SQL brut, sans balises Markdown.
 """.strip()
 
@@ -282,14 +291,25 @@ def parse_plan(content, schemas):
         raise ValueError("Ollama doit renvoyer un objet JSON.")
 
     clarification = plan.get("clarification")
+    options = plan.get("options", [])
     queries = plan.get("queries")
+
+    if not isinstance(options, list) or len(options) > 4:
+        raise ValueError("Les options de clarification sont invalides.")
+    if any(not isinstance(option, str) or not option.strip() for option in options):
+        raise ValueError("Chaque option de clarification doit être un texte.")
+    options = [option.strip() for option in options]
 
     if clarification is not None:
         if not isinstance(clarification, str) or not clarification.strip():
             raise ValueError("La réponse de clarification est invalide.")
         if queries is not None and queries != {}:
             raise ValueError("Une clarification seule ne doit pas contenir de SQL.")
-        return clarification.strip(), {}
+        if len(options) < 2:
+            raise ValueError(
+                "Une clarification doit proposer au moins deux options."
+            )
+        return clarification.strip(), {}, options
 
     if not isinstance(queries, dict):
         raise ValueError(
@@ -298,6 +318,8 @@ def parse_plan(content, schemas):
 
     if not queries:
         raise ValueError("Ollama n'a proposé aucune requête.")
+    if options:
+        raise ValueError("Les options ne sont permises qu'avec une clarification.")
 
     for database, query in queries.items():
         if database not in schemas:
@@ -305,7 +327,7 @@ def parse_plan(content, schemas):
         if not isinstance(query, str) or not query.strip():
             raise ValueError(f"Requête manquante pour {database}.")
 
-    return None, queries
+    return None, queries, []
 
 
 def execute_query(connection, query):
@@ -375,7 +397,7 @@ def main():
                     continue
 
                 try:
-                    clarification, queries = ask_ollama(
+                    clarification, queries, options = ask_ollama(
                         question, schemas, history, model
                     )
                 except (URLError, TimeoutError, ValueError, KeyError) as error:
@@ -384,6 +406,9 @@ def main():
 
                 if clarification:
                     print(clarification)
+                    print("Réponds en recopiant l'une des options proposées :")
+                    for index, option in enumerate(options, start=1):
+                        print(f"  {index}. {option}")
                 else:
                     result_sets = []
                     for database, query in queries.items():

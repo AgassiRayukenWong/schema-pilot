@@ -110,11 +110,11 @@ def answer_question(question, history):
             }
 
     examples = find_feedback_examples(question, schemas)
-    clarification, queries = ask_ollama(
+    clarification, queries, options = ask_ollama(
         question, schemas, history, model, examples=examples
     )
     if clarification:
-        return clarification, queries, clarification
+        return clarification, queries, clarification, options
 
     result_sets = []
     errors = []
@@ -145,7 +145,7 @@ def answer_question(question, history):
     answer = format_answer(question, result_sets) if result_sets else "Je n’ai trouvé aucun résultat."
     if errors:
         answer = f"{answer}\n\n" + "\n".join(errors)
-    return answer, queries, None
+    return answer, queries, None, []
 
 
 def save_feedback(response_id, question, answer, queries, rating):
@@ -249,8 +249,30 @@ class SchemaPilotChat:
         )
         return card
 
-    def add_answer(self, question, answer, queries):
+    def add_answer(self, question, answer, queries, options):
         card = self.add_message("SchemaPilot", answer)
+
+        if options:
+            prompt = tk.Label(
+                card,
+                text="Choisis une réponse :",
+                background="white",
+                foreground=INK,
+                font=("Segoe UI", 10, "bold"),
+                anchor="w",
+            )
+            prompt.pack(fill="x", pady=(10, 4))
+
+            choices = ttk.Frame(card)
+            choices.pack(fill="x")
+            for option in options:
+                ttk.Button(
+                    choices,
+                    text=option,
+                    command=lambda value=option: self.send_option(question, value),
+                ).pack(side="left", padx=(0, 6))
+            return
+
         actions = ttk.Frame(card)
         actions.pack(fill="x", pady=(10, 0))
 
@@ -293,6 +315,14 @@ class SchemaPilotChat:
                 actions, text="Voir le SQL", command=lambda: self.show_sql(queries),
             ).pack(side="right")
 
+    def send_option(self, question, option):
+        if self.busy:
+            return
+        clarified_question = f"{question} — Précision : {option}"
+        self.entry.delete(0, "end")
+        self.entry.insert(0, clarified_question)
+        self.send()
+
     def show_sql(self, queries):
         window = tk.Toplevel(self.root)
         window.title("SQL généré")
@@ -329,15 +359,15 @@ class SchemaPilotChat:
 
     def run_question(self, question, history):
         try:
-            answer, queries, clarification = answer_question(question, history)
+            answer, queries, clarification, options = answer_question(question, history)
         except Exception as error:
-            self.pending.put((question, str(error), None, None))
+            self.pending.put((question, str(error), None, None, []))
         else:
-            self.pending.put((question, answer, queries, clarification))
+            self.pending.put((question, answer, queries, clarification, options))
 
     def poll_result(self):
         try:
-            question, answer, queries, clarification = self.pending.get_nowait()
+            question, answer, queries, clarification, options = self.pending.get_nowait()
         except queue.Empty:
             self.root.after(75, self.poll_result)
             return
@@ -351,7 +381,7 @@ class SchemaPilotChat:
             self.add_message("Erreur", answer)
             return
 
-        self.add_answer(question, answer, queries)
+        self.add_answer(question, answer, queries, options)
         self.history.append({"question": question, "clarification": clarification})
         self.history = self.history[-4:]
 
