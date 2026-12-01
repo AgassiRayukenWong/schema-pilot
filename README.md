@@ -183,7 +183,7 @@ Pour ouvrir la fenêtre SchemaPilot :
 .\.venv\Scripts\python.exe gui.py
 ```
 
-La GUI se connecte aux mêmes bases `shop` et `reservations` que le mode terminal. Elle affiche le résultat de chaque base séparément, permet d’ouvrir le bouton **Voir le SQL** pour consulter les requêtes générées et propose les boutons **Utile** et **Incorrect** pour enregistrer un avis local dans `feedback.sqlite3`.
+La GUI se connecte aux mêmes bases `shop` et `reservations` que le mode terminal. Les réponses sont reformulées en langage courant et masquent les noms de tables et les identifiants techniques quand ils ne sont pas utiles. Pour consulter les requêtes générées, ouvre **Voir le SQL**. Les boutons **Utile** et **Incorrect** enregistrent un avis local dans `feedback.sqlite3`. Quand une précision est réellement nécessaire, SchemaPilot propose des choix formulés en mots simples.
 
 ## Questions à tester
 

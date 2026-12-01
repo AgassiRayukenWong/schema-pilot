@@ -14,7 +14,13 @@ import psycopg
 from dotenv import load_dotenv
 from psycopg.rows import dict_row
 
-from app import ask_ollama, read_schema
+from app import (
+    ask_ollama,
+    enrich_rows,
+    format_answer,
+    friendly_database_name,
+    read_schema,
+)
 
 
 DATABASES = {
@@ -22,13 +28,14 @@ DATABASES = {
         "Boutique : clients, commandes et montants en euros. "
         "Pour calculer les dépenses d'un client, relie orders.customer_id "
         "à customers.id, filtre sur customers.name et additionne orders.amount_eur."
+        " "
         "Le nom enregistré peut être un prénom seul, comme Karim. "
         "Recherche le nom donné dans customers.name. Demande une précision "
         "uniquement si plusieurs clients correspondent. "
     ),
     "reservations": (
         "Hôtel : voyageurs, chambres et réservations. "
-        "Relie bookings.room_id à rooms.id pour compter les réservations par chambre."
+        "Relie bookings.room_id à rooms.id pour compter les réservations par chambre. "
         "Pour identifier une chambre dans la réponse, affiche rooms.name. "
         "Si une chambre est nommée, filtre sur rooms.name. "
         "Pour une question combinée avec la boutique, applique les filtres "
@@ -102,10 +109,6 @@ def answer_question(question, history):
                 **read_schema(connection),
             }
 
-    for database, schema in schemas.items():
-        tables = sorted({column["table_name"] for column in schema["columns"]})
-        print(f"{database} : {', '.join(tables)}")
-
     examples = find_feedback_examples(question, schemas)
     clarification, queries = ask_ollama(
         question, schemas, history, model, examples=examples
@@ -113,7 +116,8 @@ def answer_question(question, history):
     if clarification:
         return clarification, queries, clarification
 
-    results = []
+    result_sets = []
+    errors = []
     for database, query in queries.items():
         try:
             with psycopg.connect(
@@ -128,17 +132,20 @@ def answer_question(question, history):
                 with connection.cursor(name="schema_pilot_gui_results") as cursor:
                     cursor.execute(query)
                     rows = cursor.fetchmany(20)
+                rows = enrich_rows(connection, database, question, rows)
         except psycopg.Error as error:
-            results.append(f"{database}\nErreur PostgreSQL : {error}")
+            errors.append(
+                f"{friendly_database_name(database)} : je n’ai pas pu lire les données. "
+                "Vérifie que PostgreSQL est démarré."
+            )
             continue
 
-        lines = [
-            "  ·  ".join(f"{key} : {value}" for key, value in row.items())
-            for row in rows
-        ]
-        results.append(f"{database}\n" + "\n".join(lines or ["Aucun résultat."]))
+        result_sets.append((database, rows))
 
-    return "\n\n".join(results), queries, None
+    answer = format_answer(question, result_sets) if result_sets else "Je n’ai trouvé aucun résultat."
+    if errors:
+        answer = f"{answer}\n\n" + "\n".join(errors)
+    return answer, queries, None
 
 
 def save_feedback(response_id, question, answer, queries, rating):

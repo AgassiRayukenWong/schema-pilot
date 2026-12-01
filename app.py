@@ -1,6 +1,7 @@
 import json
 import os
 from contextlib import ExitStack
+from decimal import Decimal
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
@@ -9,6 +10,163 @@ from dotenv import load_dotenv
 from psycopg.rows import dict_row
 
 DATABASES = ("shop", "reservations")
+
+FRIENDLY_DATABASE_NAMES = {
+    "shop": "Commandes",
+    "reservations": "Réservations",
+}
+
+FRIENDLY_COLUMN_NAMES = {
+    "room_name": "Chambre",
+    "customer_name": "Client",
+    "guest_name": "Voyageur",
+    "full_name": "Voyageur",
+    "reservation_count": "Réservations",
+    "total_reservations": "Réservations",
+    "order_count": "Commandes",
+    "total_orders": "Commandes",
+    "total_amount_eur": "Montant total",
+    "total_spent_eur": "Dépenses",
+    "amount_eur": "Montant",
+    "check_in": "Arrivée",
+}
+
+
+def friendly_database_name(database):
+    return FRIENDLY_DATABASE_NAMES.get(database, database)
+
+
+def friendly_column_name(column):
+    if column in FRIENDLY_COLUMN_NAMES:
+        return FRIENDLY_COLUMN_NAMES[column]
+    return column.replace("_", " ").capitalize()
+
+
+def format_value(value, column):
+    if value is None:
+        return "non renseigné"
+    if isinstance(value, Decimal):
+        text = f"{value:.2f}" if column.endswith("_eur") else f"{value:g}"
+        text = text.replace(".", ",")
+        return f"{text} €" if column.endswith("_eur") else text
+    return str(value)
+
+
+def enrich_rows(connection, database, question, rows):
+    """Ajoute les noms utiles quand le modèle ne sélectionne qu'un identifiant."""
+    enriched = [dict(row) for row in rows]
+    question_lower = question.casefold()
+
+    lookups = []
+    if enriched and database == "reservations" and "room_id" in enriched[0]:
+        lookups.append(("room_id", "public.rooms", "room_name"))
+    if enriched and database == "shop" and "customer_id" in enriched[0]:
+        lookups.append(("customer_id", "public.customers", "customer_name"))
+
+    for id_column, table, name_column in lookups:
+        if name_column in enriched[0]:
+            continue
+        if id_column == "room_id" and not any(
+            word in question_lower for word in ("chambre", "room")
+        ):
+            continue
+        if id_column == "customer_id" and not any(
+            word in question_lower for word in ("client", "customer")
+        ):
+            continue
+
+        identifiers = {
+            row[id_column]
+            for row in enriched
+            if row.get(id_column) is not None
+        }
+        if not identifiers:
+            continue
+
+        names = connection.execute(
+            f"SELECT id, name FROM {table} WHERE id = ANY(%s)",
+            (list(identifiers),),
+        ).fetchall()
+        names_by_id = {row["id"]: row["name"] for row in names}
+        for row in enriched:
+            identifier = row.get(id_column)
+            if identifier in names_by_id:
+                row[name_column] = names_by_id[identifier]
+
+    return enriched
+
+
+def format_rows_for_user(question, database, rows):
+    """Transforme des lignes SQL en réponse lisible sans détails techniques."""
+    if not rows:
+        return "Je n’ai trouvé aucun résultat."
+
+    records = [dict(row) for row in rows]
+    question_lower = question.casefold()
+    first = records[0]
+    room_name = first.get("room_name") or first.get("name")
+    reservation_count = next(
+        (first.get(key) for key in (
+            "reservation_count", "total_reservations", "count", "count_bookings"
+        ) if key in first),
+        None,
+    )
+    if (
+        database == "reservations"
+        and room_name is not None
+        and reservation_count is not None
+        and "chambre" in question_lower
+        and "plus" in question_lower
+    ):
+        plural = "réservation" if reservation_count == 1 else "réservations"
+        return (
+            f"La chambre « {room_name} » a reçu le plus de {plural} "
+            f"({format_value(reservation_count, 'reservation_count')})."
+        )
+
+    count_columns = (
+        "total_orders", "order_count", "total_reservations", "reservation_count"
+    )
+    for column in count_columns:
+        if column in first:
+            label = "commandes" if "order" in column else "réservations"
+            return f"Il y a {format_value(first[column], column)} {label}."
+
+    if "total_amount_eur" in first:
+        return (
+            "Le montant total est de "
+            f"{format_value(first['total_amount_eur'], 'total_amount_eur')}."
+        )
+
+    if "customer_name" in first and "total_spent_eur" in first:
+        return (
+            f"{first['customer_name']} est le client qui a le plus dépensé : "
+            f"{format_value(first['total_spent_eur'], 'total_spent_eur')}."
+        )
+
+    lines = []
+    for record in records:
+        parts = []
+        for column, value in record.items():
+            if column.endswith("_id") and "id" not in question_lower:
+                continue
+            parts.append(
+                f"{friendly_column_name(column)} : {format_value(value, column)}"
+            )
+        lines.append(" · ".join(parts) or "Résultat disponible.")
+    return "\n".join(lines)
+
+
+def format_answer(question, result_sets):
+    if len(result_sets) == 1:
+        database, rows = result_sets[0]
+        return format_rows_for_user(question, database, rows)
+
+    return "\n\n".join(
+        f"{friendly_database_name(database)} :\n"
+        f"{format_rows_for_user(question, database, rows)}"
+        for database, rows in result_sets
+    )
 
 
 def read_schema(connection):
@@ -52,6 +210,22 @@ la demande et à construire le SQL. Utilise uniquement les exemples
 pertinents et compatibles avec les schémas actuels.
 La question actuelle et ses précisions priment sur les exemples.
 Adapte les noms, dates et filtres à la demande actuelle.
+
+Le résultat sera montré à une personne qui ne connaît pas SQL.
+N'utilise pas de clarification quand une interprétation raisonnable suffit.
+Par exemple, « meilleur client » signifie par défaut le client qui a le plus
+dépensé. Si une clarification est réellement indispensable, explique le
+choix en langage courant et propose deux réponses concrètes que l'utilisateur
+peut recopier, par exemple « montant dépensé » ou « nombre de commandes ».
+
+N'affiche pas d'identifiants techniques si un nom lisible existe.
+Pour une question sur la chambre qui a reçu le plus de réservations, sélectionne
+obligatoirement public.rooms.name avec un alias room_name et compte les lignes
+de public.bookings. Ne sélectionne pas seulement bookings.room_id.
+Pour une question sur un client, sélectionne customers.name avec l'alias
+customer_name plutôt que customer_id. Utilise des alias explicites pour les
+compteurs, comme total_orders ou total_reservations, et pour les montants,
+comme total_amount_eur ou total_spent_eur.
 
 Réponds avec un objet JSON contenant exactement deux champs :
 - "clarification" : null ou une question de clarification en français.
@@ -179,7 +353,11 @@ def main():
                         "Pour calculer les dépenses d'un client, relie orders.customer_id à "
                         "customers.id, filtre sur customers.name et additionne orders.amount_eur."
                     ),
-                    "reservations": "Hôtel : voyageurs, chambres et réservations.",
+                    "reservations": (
+                        "Hôtel. Les voyageurs sont dans public.guests, les chambres dans "
+                        "public.rooms et les réservations dans public.bookings. "
+                        "Pour parler d'une chambre, utilise rooms.name plutôt que rooms.id."
+                    ),
                 }
                 schemas[database] = {
                     "description": descriptions[database],
@@ -207,19 +385,25 @@ def main():
                 if clarification:
                     print(clarification)
                 else:
+                    result_sets = []
                     for database, query in queries.items():
-                        print(f"\nSQL exécuté [{database}]\n{query}")
+                        print(f"\nRequête générée [{friendly_database_name(database)}]\n{query}")
                         try:
                             rows = execute_query(connections[database], query)
+                            rows = enrich_rows(
+                                connections[database], database, question, rows
+                            )
                         except psycopg.Error as error:
-                            print(f"[{database}] Erreur PostgreSQL : {error}")
+                            print(
+                                f"[{friendly_database_name(database)}] "
+                                f"Erreur PostgreSQL : {error}"
+                            )
                             continue
 
-                        print(f"\nRésultat [{database}]")
-                        if not rows:
-                            print("Aucun résultat.")
-                        for row in rows:
-                            print(row)
+                        result_sets.append((database, rows))
+
+                    if result_sets:
+                        print(f"\n{format_answer(question, result_sets)}")
 
                 history.append(
                     {"question": question, "clarification": clarification}
